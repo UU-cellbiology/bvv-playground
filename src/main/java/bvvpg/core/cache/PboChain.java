@@ -653,7 +653,7 @@ public class PboChain
 				for ( int i = 0; i < nb; ++i )
 				{
 					final PboUploadBuffer buffer = buffers.get( bi + i );
-					cache.assign( buffer.task.getTile(), buffer.task.getKey(), buffer.getContentState() );
+					cache.assign( buffer.task.getTile(), buffer.task.getKey(), buffer.getContentState(), buffer.getLoadedCells() );
 				}
 
 				bi += nb;

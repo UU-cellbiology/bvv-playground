@@ -37,6 +37,7 @@ public class UploadBuffer implements ByteUtils.Address
 	private final Buffer buffer;
 	private final int offset;
 	private TextureCache.ContentState state;
+	private int loadedCells = -1;
 
 	public UploadBuffer( final Buffer buffer, final int offset )
 	{
@@ -70,6 +71,19 @@ public class UploadBuffer implements ByteUtils.Address
 	public void setContentState( final TextureCache.ContentState state )
 	{
 		this.state = state;
+	}
+
+	/**
+	 * Called by FillTask: number of loaded source cells in the stored data (-1 if unknown).
+	 */
+	public void setLoadedCells( final int loadedCells )
+	{
+		this.loadedCells = loadedCells;
+	}
+
+	public int getLoadedCells()
+	{
+		return loadedCells;
 	}
 
 	/**

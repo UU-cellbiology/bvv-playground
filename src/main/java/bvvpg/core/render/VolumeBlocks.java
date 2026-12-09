@@ -28,6 +28,9 @@
  */
 package bvvpg.core.render;
 
+import bdv.util.volatiles.VolatileView;
+import bvvpg.core.blocks.PartialTileUpload;
+
 import bvvpg.core.blockmath.FindRequiredBlocks;
 import bvvpg.core.blockmath.MipmapSizes;
 import bvvpg.core.blockmath.RequiredBlock;
@@ -353,9 +356,9 @@ public class VolumeBlocks
 				{
 					existingKeys.add( key );
 					final TextureCache.Tile tile = textureCache.get( key );
-					if ( tile != null || canLoadCompletely( key ) || level == maxLevel )
+					if ( tile != null || canLoadCompletely( key ) || level == maxLevel || ( allowsPartialUpload( key ) && canLoadPartially( key ) ) )
 					{
-						fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ) ) );
+						fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ), () -> countLoadedCells( key ) ) );
 						break;
 					}
 				}
@@ -372,8 +375,29 @@ public class VolumeBlocks
 		return tileAccess.get( key.image(), cacheSpec ).canLoadCompletely( key.pos(), false );
 	}
 
+	/** images marked {@link PartialTileUpload} (e.g. data still being written) get partial tiles uploaded **/
+	private static boolean allowsPartialUpload( final ImageBlockKey< ResolutionLevel3D< ? > > key )
+	{
+		Object img = key.image().getImage();
+		if ( img instanceof VolatileView )
+			img = ( ( VolatileView< ?, ? > ) img ).getVolatileViewData().getImg();
+		return img instanceof PartialTileUpload;
+	}
+
+	private boolean canLoadPartially( final ImageBlockKey< ResolutionLevel3D< ? > > key )
+	{
+		return tileAccess.get( key.image(), cacheSpec ).canLoadPartially( key.pos() );
+	}
+
+	private int countLoadedCells( final ImageBlockKey< ResolutionLevel3D< ? > > key )
+	{
+		return tileAccess.get( key.image(), cacheSpec ).countLoadedCells( key.pos() );
+	}
+
 	private boolean containsData( final ImageBlockKey< ResolutionLevel3D< ? > > key )
 	{
+		if ( allowsPartialUpload( key ) )
+			return canLoadPartially( key );
 		/*
 		 * TODO.
 		 *

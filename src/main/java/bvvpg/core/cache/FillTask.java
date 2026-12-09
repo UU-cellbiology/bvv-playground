@@ -35,4 +35,14 @@ public interface FillTask
 	boolean containsData();
 
 	void fill( UploadBuffer buffer );
+
+	/**
+	 * Number of source cells under this block that are loaded right now,
+	 * or -1 if unknown. An INCOMPLETE tile is uploaded again only when this
+	 * number has grown since its last upload (-1: always uploaded again).
+	 */
+	default int numLoadedCells()
+	{
+		return -1;
+	}
 }
