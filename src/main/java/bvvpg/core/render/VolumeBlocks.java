@@ -44,6 +44,7 @@ import bvvpg.core.cache.UploadBuffer;
 import bvvpg.core.multires.ResolutionLevel3D;
 import bvvpg.core.util.MatrixMath;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import net.imglib2.Interval;
@@ -98,6 +99,43 @@ public class VolumeBlocks
 	private RequiredBlocks requiredBlocks;
 
 	/**
+	 * For stacks marked {@link PartialTileUpload} (data still being written): how many levels
+	 * the LUT base level may be lowered below what the view needs, so that finer levels can
+	 * stand in for coarser ones that are not written yet (e.g. a pyramid built after acquisition).
+	 */
+	public static int MAX_FINER_LEVELS = 3;
+
+	/** whether the current stack may use finer levels as fallback (marked {@link PartialTileUpload}) */
+	private boolean finerFallback;
+
+	/** base level the view needs, before lowering it for finer fallback */
+	private int viewBaseLevel;
+
+	/** current lowering of the base level below {@link #viewBaseLevel}; adapted every frame */
+	private int finerBaseOffset;
+
+	/** whether the renderer raised the base level this frame (too many tiles for the texture cache) */
+	private boolean baseRaisedByRenderer;
+
+	/** after the renderer had to raise the base level, {@link #finerBaseOffset} stays at most this... */
+	private int overflowOffsetLimit = Integer.MAX_VALUE;
+
+	/** ...for this many more frames, so that lowering and raising do not alternate every frame */
+	private int overflowLimitFrames = 0;
+
+	/** frames to keep the limit after the texture cache overflowed */
+	public static int OVERFLOW_COOLDOWN_FRAMES = 120;
+
+	/** stack of the previous frame, to keep {@link #finerBaseOffset} per source */
+	private MultiResolutionStack3D< ? > previousStack;
+
+	/** this frame: finest level below the base where probing found data for blocks that had none at or above the base */
+	private int wantedBaseLevel;
+
+	/** this frame: finest level used by any fill task */
+	private int finestUsedLevel;
+
+	/**
 	 * @param multiResolutionStack single-channel, multi-resolution source
 	 * @param viewportWidth width of the surface to be rendered
 	 * @param pv {@code projection * view} matrix, transforms world coordinates to NDC coordinates
@@ -115,7 +153,18 @@ public class VolumeBlocks
 		final Matrix4f model = MatrixMath.affine( multiResolutionStack.getSourceTransform(), new Matrix4f() );
 		pvm.set( pv ).mul( model );
 		sizes.init( pvm, viewportWidth, multiResolutionStack.resolutions() );
-		baseLevel = sizes.getBaseLevel();
+		viewBaseLevel = sizes.getBaseLevel();
+		baseRaisedByRenderer = false;
+		if ( previousStack == null || !previousStack.equals( multiResolutionStack ) )
+		{
+			finerBaseOffset = 0;
+			overflowLimitFrames = 0;
+		}
+		if ( overflowLimitFrames > 0 && --overflowLimitFrames == 0 )
+			overflowOffsetLimit = Integer.MAX_VALUE;
+		previousStack = multiResolutionStack;
+		finerFallback = allowsPartialUpload( multiResolutionStack.resolutions().get( 0 ) );
+		baseLevel = finerFallback ? Math.max( 0, viewBaseLevel - finerBaseOffset ) : viewBaseLevel;
 	}
 
 	/**
@@ -136,6 +185,14 @@ public class VolumeBlocks
 	 */
 	public void setBaseLevel( final int baseLevel )
 	{
+		if ( finerFallback && baseLevel > this.baseLevel )
+		{
+			// raised by the renderer because there are too many tiles: do not lower it again
+			baseRaisedByRenderer = true;
+			finerBaseOffset = Math.max( 0, viewBaseLevel - baseLevel );
+			overflowOffsetLimit = finerBaseOffset;
+			overflowLimitFrames = OVERFLOW_COOLDOWN_FRAMES;
+		}
 		this.baseLevel = baseLevel;
 	}
 
@@ -177,7 +234,11 @@ public class VolumeBlocks
 		// block coordinates are grid coordinates of baseLevel resolution
 		requiredBlocks = getRequiredBlocks( baseLevel );
 		assignBestLevels( requiredBlocks, baseLevel, baseLevel );
+		wantedBaseLevel = baseLevel;
+		finestUsedLevel = Integer.MAX_VALUE;
 		final List< FillTask > fillTasks = getFillTasks( requiredBlocks, baseLevel );
+		if ( finerFallback )
+			updateFinerBaseOffset();
 		return fillTasks;
 	}
 
@@ -201,6 +262,7 @@ public class VolumeBlocks
 		for ( RequiredBlock block : requiredBlocks.getBlocks() )
 		{
 			final int[] g0 = block.getGridPos();
+			boolean placed = false;
 			for ( int level = block.getBestLevel(); level <= maxLevel; ++level )
 			{
 				final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
@@ -214,10 +276,30 @@ public class VolumeBlocks
 					lut.putTile( g0, tile, level );
 					if ( level != block.getBestLevel() || tile.state() == TextureCache.ContentState.INCOMPLETE )
 						complete = false;
+					placed = true;
 					break;
 				}
 				else if ( level == maxLevel )
 					complete = false;
+			}
+			if ( !placed && finerFallback )
+			{
+				// nothing at the best level or coarser: use the closest finer level that is present
+				for ( int level = Math.min( block.getBestLevel(), maxLevel + 1 ) - 1; level >= baseLevel; --level )
+				{
+					final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+					final double[] sj = resolution.getS();
+					for ( int d = 0; d < 3; ++d )
+						gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * r[ d ] );
+					final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, gj ) );
+					if ( tile != null )
+					{
+						tile.useAtTimestamp( timestamp );
+						lut.putTile( g0, tile, level );
+						complete = false;
+						break;
+					}
+				}
 			}
 		}
 		return complete;
@@ -329,13 +411,17 @@ public class VolumeBlocks
 					( g0[ 0 ] + 0.5f ) * scale[ 0 ],
 					( g0[ 1 ] + 0.5f ) * scale[ 1 ],
 					( g0[ 2 ] + 0.5f ) * scale[ 2 ] );
-			final int bestLevel = Math.max( minLevel, sizes.bestLevel( blockCenter, tmp ) );
+			int bestLevel = Math.max( minLevel, sizes.bestLevel( blockCenter, tmp ) );
+			if ( finerFallback )
+				bestLevel = Math.min( bestLevel, Math.min( multiResolutionStack.resolutions().size() - 1, baseLevel + MultiVolumeShaderMip.NUM_BLOCK_SCALES - 2 ) );
 			block.setBestLevel( bestLevel );
 		}
 	}
 
 	private List< FillTask > getFillTasks( final RequiredBlocks requiredBlocks, final int baseLevel )
 	{
+		if ( finerFallback )
+			return getFillTasksWithFinerFallback( requiredBlocks, baseLevel );
 		final int maxLevel = multiResolutionStack.resolutions().size() - 1;
 		final int[] r = multiResolutionStack.resolutions().get( baseLevel ).getR();
 		final HashSet< ImageBlockKey< ? > > existingKeys = new HashSet<>();
@@ -370,6 +456,105 @@ public class VolumeBlocks
 		return fillTasks;
 	}
 
+	/**
+	 * Fill tasks for stacks marked {@link PartialTileUpload}. Like the normal version
+	 * (best level first, then coarser), but if no level from the best one up is available,
+	 * the closest finer level down to {@link #baseLevel} is used. For blocks that have
+	 * nothing at or above the base level, finer levels below it are probed (once per
+	 * best-level tile), and {@link #wantedBaseLevel} records the finest level with data,
+	 * so that the base level can be lowered for the next frame.
+	 */
+	private List< FillTask > getFillTasksWithFinerFallback( final RequiredBlocks requiredBlocks, final int baseLevel )
+	{
+		final int maxLevel = Math.min( multiResolutionStack.resolutions().size() - 1, baseLevel + MultiVolumeShaderMip.NUM_BLOCK_SCALES - 2 );
+		final int lowestProbeLevel = Math.max( 0, viewBaseLevel - Math.min( MAX_FINER_LEVELS, viewBaseLevel ) );
+		final int[] r = multiResolutionStack.resolutions().get( baseLevel ).getR();
+		// key -> whether it is available (a task was made for it)
+		final HashMap< ImageBlockKey< ? >, Boolean > seen = new HashMap<>();
+		final HashSet< ImageBlockKey< ? > > probed = new HashSet<>();
+		final List< FillTask > fillTasks = new ArrayList<>();
+		for ( RequiredBlock block : requiredBlocks.getBlocks() )
+		{
+			final int[] g0 = block.getGridPos();
+			final int best = block.getBestLevel();
+			boolean found = false;
+			for ( int level = best; level <= maxLevel && !found; ++level )
+				found = tryLevel( keyAt( level, g0, r ), level, seen, fillTasks );
+			for ( int level = best - 1; level >= baseLevel && !found; --level )
+				found = tryLevel( keyAt( level, g0, r ), level, seen, fillTasks );
+			if ( !found && baseLevel > lowestProbeLevel && probed.add( keyAt( best, g0, r ) ) )
+			{
+				// is there data finer than the base level? then lower the base next frame
+				for ( int level = baseLevel - 1; level >= lowestProbeLevel; --level )
+				{
+					final ImageBlockKey< ResolutionLevel3D< ? > > key = keyAt( level, g0, r );
+					if ( textureCache.get( key ) != null || canLoadPartially( key ) )
+					{
+						wantedBaseLevel = Math.min( wantedBaseLevel, level );
+						break;
+					}
+				}
+			}
+		}
+		return fillTasks;
+	}
+
+	/**
+	 * Make a fill task for {@code key} if its tile is present or (partially) loadable.
+	 * Each key is checked once per frame.
+	 *
+	 * @return whether the block is available at this level
+	 */
+	private boolean tryLevel( final ImageBlockKey< ResolutionLevel3D< ? > > key, final int level,
+			final HashMap< ImageBlockKey< ? >, Boolean > seen, final List< FillTask > fillTasks )
+	{
+		final Boolean known = seen.get( key );
+		if ( known != null )
+			return known;
+		// canLoadCompletely( key ) first: it also requests (queues) all cells of the block
+		final boolean available = textureCache.get( key ) != null | canLoadCompletely( key ) || canLoadPartially( key );
+		seen.put( key, available );
+		if ( available )
+		{
+			fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ), () -> countLoadedCells( key ) ) );
+			finestUsedLevel = Math.min( finestUsedLevel, level );
+		}
+		return available;
+	}
+
+	/** key of the block at {@code level} that contains base-level block {@code g0} */
+	private ImageBlockKey< ResolutionLevel3D< ? > > keyAt( final int level, final int[] g0, final int[] baseR )
+	{
+		final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+		final double[] sj = resolution.getS();
+		final int[] gj = new int[ 3 ];
+		for ( int d = 0; d < 3; ++d )
+			gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * baseR[ d ] );
+		return new ImageBlockKey<>( resolution, gj );
+	}
+
+	/**
+	 * Adapt {@link #finerBaseOffset} for the next frame: go down at once to the finest
+	 * level that probing found data at; come back up one level per frame when the lowered
+	 * levels are no longer used. Never lower it again in a frame where the renderer raised it.
+	 */
+	private void updateFinerBaseOffset()
+	{
+		final int cap = Math.min( Math.min( MAX_FINER_LEVELS, viewBaseLevel ), overflowOffsetLimit );
+		final int used = finestUsedLevel == Integer.MAX_VALUE ? viewBaseLevel : Math.min( finestUsedLevel, viewBaseLevel );
+		int target = viewBaseLevel - used;
+		if ( wantedBaseLevel < baseLevel )
+			target = Math.max( target, viewBaseLevel - wantedBaseLevel );
+		target = Math.max( 0, Math.min( cap, target ) );
+		if ( target > finerBaseOffset )
+		{
+			if ( !baseRaisedByRenderer )
+				finerBaseOffset = target;
+		}
+		else if ( target < finerBaseOffset )
+			finerBaseOffset = finerBaseOffset - 1;
+	}
+
 	private boolean canLoadCompletely( final ImageBlockKey< ResolutionLevel3D< ? > > key )
 	{
 		return tileAccess.get( key.image(), cacheSpec ).canLoadCompletely( key.pos(), false );
@@ -378,7 +563,12 @@ public class VolumeBlocks
 	/** images marked {@link PartialTileUpload} (e.g. data still being written) get partial tiles uploaded **/
 	private static boolean allowsPartialUpload( final ImageBlockKey< ResolutionLevel3D< ? > > key )
 	{
-		Object img = key.image().getImage();
+		return allowsPartialUpload( key.image() );
+	}
+
+	private static boolean allowsPartialUpload( final ResolutionLevel3D< ? > resolution )
+	{
+		Object img = resolution.getImage();
 		if ( img instanceof VolatileView )
 			img = ( ( VolatileView< ?, ? > ) img ).getVolatileViewData().getImg();
 		return img instanceof PartialTileUpload;
