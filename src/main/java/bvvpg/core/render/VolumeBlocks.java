@@ -487,8 +487,7 @@ public class VolumeBlocks
 				// is there data finer than the base level? then lower the base next frame
 				for ( int level = baseLevel - 1; level >= lowestProbeLevel; --level )
 				{
-					final ImageBlockKey< ResolutionLevel3D< ? > > key = keyAt( level, g0, r );
-					if ( textureCache.get( key ) != null || canLoadPartially( key ) )
+					if ( hasDataUnder( level, g0, r ) )
 					{
 						wantedBaseLevel = Math.min( wantedBaseLevel, level );
 						break;
@@ -520,6 +519,37 @@ public class VolumeBlocks
 			finestUsedLevel = Math.min( finestUsedLevel, level );
 		}
 		return available;
+	}
+
+	/**
+	 * Whether any block at the finer {@code level} inside base-level block {@code g0} is present
+	 * in the texture cache or has loaded cells. Checks all of them (e.g. 2x2x2 one level down),
+	 * stopping at the first one with data, so a missing first sub-block does not hide the others.
+	 * Requesting them also queues their cells for loading.
+	 */
+	private boolean hasDataUnder( final int level, final int[] g0, final int[] baseR )
+	{
+		final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+		final int[] rl = resolution.getR();
+		final int[] blockSize = cacheSpec.blockSize();
+		final int[] start = new int[ 3 ];
+		final int[] end = new int[ 3 ];
+		for ( int d = 0; d < 3; ++d )
+		{
+			final int n = Math.max( 1, baseR[ d ] / rl[ d ] );
+			final int numBlocks = ( int ) ( ( resolution.getImage().dimension( d ) + blockSize[ d ] - 1 ) / blockSize[ d ] );
+			start[ d ] = g0[ d ] * n;
+			end[ d ] = Math.min( start[ d ] + n, numBlocks );
+		}
+		for ( int z = start[ 2 ]; z < end[ 2 ]; ++z )
+			for ( int y = start[ 1 ]; y < end[ 1 ]; ++y )
+				for ( int x = start[ 0 ]; x < end[ 0 ]; ++x )
+				{
+					final ImageBlockKey< ResolutionLevel3D< ? > > key = new ImageBlockKey<>( resolution, new int[] { x, y, z } );
+					if ( textureCache.get( key ) != null || canLoadPartially( key ) )
+						return true;
+				}
+		return false;
 	}
 
 	/** key of the block at {@code level} that contains base-level block {@code g0} */
@@ -574,9 +604,10 @@ public class VolumeBlocks
 		return img instanceof PartialTileUpload;
 	}
 
+	/** whether some cell under the block's core is loaded; cells reaching only into the padding (neighbours) do not count */
 	private boolean canLoadPartially( final ImageBlockKey< ResolutionLevel3D< ? > > key )
 	{
-		return tileAccess.get( key.image(), cacheSpec ).canLoadPartially( key.pos() );
+		return tileAccess.get( key.image(), cacheSpec ).canLoadPartiallyCore( key.pos() );
 	}
 
 	private int countLoadedCells( final ImageBlockKey< ResolutionLevel3D< ? > > key )
