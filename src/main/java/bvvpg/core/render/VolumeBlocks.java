@@ -126,6 +126,19 @@ public class VolumeBlocks
 	/** frames to keep the limit after the texture cache overflowed */
 	public static int OVERFLOW_COOLDOWN_FRAMES = 120;
 
+	/**
+	 * At most this many LUT texels for a volume whose base level is lowered for finer fallback.
+	 * Lowering the base by k levels makes the LUT of the whole visible region up to 8^k times larger,
+	 * and it is rebuilt and uploaded every frame.
+	 */
+	public static int MAX_FALLBACK_LUT_TEXELS = 8_000_000;
+
+	/** LUT width/height limit (GL_MAX_3D_TEXTURE_SIZE), set by the renderer */
+	private int lutMaxDimension = 2048;
+
+	/** LUT depth limit: this volume's share of GL_MAX_3D_TEXTURE_SIZE, as the LUTs of all volumes are stacked along z */
+	private int lutMaxDepth = 2048;
+
 	/** stack of the previous frame, to keep {@link #finerBaseOffset} per source */
 	private MultiResolutionStack3D< ? > previousStack;
 
@@ -183,6 +196,20 @@ public class VolumeBlocks
 	 * Set the base resolution level for rendering the volume.
 	 * Every block in the volumes LUT is at this level or higher (coarser).
 	 */
+	/**
+	 * Set the LUT size limits used when lowering the base level for finer fallback.
+	 *
+	 * @param maxDimension
+	 *            maximum LUT width and height (GL_MAX_3D_TEXTURE_SIZE)
+	 * @param maxDepth
+	 *            maximum LUT depth for this volume (its share of GL_MAX_3D_TEXTURE_SIZE)
+	 */
+	public void setLutLimits( final int maxDimension, final int maxDepth )
+	{
+		lutMaxDimension = maxDimension;
+		lutMaxDepth = maxDepth;
+	}
+
 	public void setBaseLevel( final int baseLevel )
 	{
 		if ( finerFallback && baseLevel > this.baseLevel )
@@ -578,11 +605,43 @@ public class VolumeBlocks
 		target = Math.max( 0, Math.min( cap, target ) );
 		if ( target > finerBaseOffset )
 		{
+			// lower only as far as the LUT stays within its limits
+			while ( target > finerBaseOffset && !lutFits( viewBaseLevel - target ) )
+				--target;
 			if ( !baseRaisedByRenderer )
 				finerBaseOffset = target;
 		}
 		else if ( target < finerBaseOffset )
 			finerBaseOffset = finerBaseOffset - 1;
+
+		// the current LUT has grown too large (e.g. after zooming out): step back up
+		if ( finerBaseOffset > 0 && baseLevel < viewBaseLevel && !lutFits( baseLevel ) )
+			finerBaseOffset = Math.min( finerBaseOffset, viewBaseLevel - baseLevel - 1 );
+	}
+
+	/**
+	 * Estimate whether the LUT for the visible region would stay within its limits at
+	 * {@code candidateBase}, from the block range required at the current base level.
+	 * At the view's own base level only the texture size limits apply (as without fallback).
+	 */
+	private boolean lutFits( final int candidateBase )
+	{
+		if ( requiredBlocks == null || requiredBlocks.getBlocks().isEmpty() )
+			return true;
+		final int[] rmin = requiredBlocks.getMin();
+		final int[] rmax = requiredBlocks.getMax();
+		final int[] rCurrent = multiResolutionStack.resolutions().get( baseLevel ).getR();
+		final int[] rCandidate = multiResolutionStack.resolutions().get( candidateBase ).getR();
+		long texels = 1;
+		for ( int d = 0; d < 3; ++d )
+		{
+			// + 2: LookupTextureARGB pads by one texel on each side
+			final long n = ( long ) ( rmax[ d ] - rmin[ d ] + 1 ) * rCurrent[ d ] / rCandidate[ d ] + 2;
+			if ( n > ( d == 2 ? lutMaxDepth : lutMaxDimension ) )
+				return false;
+			texels *= n;
+		}
+		return candidateBase >= viewBaseLevel || texels <= MAX_FALLBACK_LUT_TEXELS;
 	}
 
 	private boolean canLoadCompletely( final ImageBlockKey< ResolutionLevel3D< ? > > key )
