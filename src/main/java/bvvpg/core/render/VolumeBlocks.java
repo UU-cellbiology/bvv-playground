@@ -106,7 +106,7 @@ public class VolumeBlocks
 	 */
 	public static int MAX_FINER_LEVELS = 3;
 
-	/** whether the current stack has its own {@link LevelFallbackOrder} (which may include finer levels) */
+	/** whether the current stack uses the ordered level choice: it has a {@link LevelFallbackOrder} or is marked {@link PartialTileUpload} */
 	private boolean finerFallback;
 
 	/** per best level: the levels to try, from the stack's {@link LevelFallbackOrder}; computed in init */
@@ -170,9 +170,12 @@ public class VolumeBlocks
 		final Matrix4f model = MatrixMath.affine( multiResolutionStack.getSourceTransform(), new Matrix4f() );
 		pvm.set( pv ).mul( model );
 		sizes.init( pvm, viewportWidth, multiResolutionStack.resolutions() );
+		final int previousBaseLevel = baseLevel;
+		final int previousViewBaseLevel = viewBaseLevel;
 		viewBaseLevel = sizes.getBaseLevel();
 		baseRaisedByRenderer = false;
-		if ( previousStack == null || !previousStack.equals( multiResolutionStack ) )
+		final boolean sameStack = previousStack != null && previousStack.equals( multiResolutionStack );
+		if ( !sameStack )
 		{
 			finerBaseOffset = 0;
 			overflowLimitFrames = 0;
@@ -180,7 +183,11 @@ public class VolumeBlocks
 		if ( overflowLimitFrames > 0 && --overflowLimitFrames == 0 )
 			overflowOffsetLimit = Integer.MAX_VALUE;
 		previousStack = multiResolutionStack;
-		final LevelFallbackOrder order = levelFallbackOrder( multiResolutionStack.resolutions().get( 0 ) );
+		final LevelFallbackOrder customOrder = levelFallbackOrder( multiResolutionStack.resolutions().get( 0 ) );
+		// partial tiles without an order of their own: BVV's default order, but with the
+		// "complete tiles first" choice below, so partial tiles never replace complete ones
+		final LevelFallbackOrder order = customOrder != null ? customOrder
+				: allowsPartialUpload( multiResolutionStack.resolutions().get( 0 ) ) ? LevelFallbackOrder::coarserOnly : null;
 		finerFallback = order != null;
 		if ( finerFallback )
 		{
@@ -189,6 +196,17 @@ public class VolumeBlocks
 				levelOrder = new int[ numLevels ][];
 			for ( int best = 0; best < numLevels; ++best )
 				levelOrder[ best ] = order.levelsToTry( best, numLevels );
+
+			// Zoomed out since the previous frame (the view's base level rose): keep the previous (finer) base level for now, so that
+			// complete finer tiles stay addressable until the coarser ones are complete; the usual
+			// adaptation raises it afterwards. Only as far as a LUT of the whole volume would fit.
+			if ( sameStack && viewBaseLevel > previousViewBaseLevel && viewBaseLevel > previousBaseLevel && listsFinerLevels( viewBaseLevel ) )
+			{
+				int hold = Math.min( viewBaseLevel - previousBaseLevel, Math.min( Math.min( MAX_FINER_LEVELS, viewBaseLevel ), overflowOffsetLimit ) );
+				while ( hold > finerBaseOffset && !wholeVolumeLutFits( viewBaseLevel - hold ) )
+					--hold;
+				finerBaseOffset = Math.max( finerBaseOffset, hold );
+			}
 		}
 		baseLevel = finerFallback ? Math.max( 0, viewBaseLevel - finerBaseOffset ) : viewBaseLevel;
 	}
@@ -468,7 +486,7 @@ public class VolumeBlocks
 				{
 					existingKeys.add( key );
 					final TextureCache.Tile tile = textureCache.get( key );
-					if ( tile != null || canLoadCompletely( key ) || level == maxLevel || ( allowsPartialUpload( key ) && canLoadPartially( key ) ) )
+					if ( tile != null || canLoadCompletely( key ) || level == maxLevel )
 					{
 						fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ), () -> countLoadedCells( key ) ) );
 						break;
@@ -494,63 +512,145 @@ public class VolumeBlocks
 		final int maxLevel = Math.min( multiResolutionStack.resolutions().size() - 1, baseLevel + MultiVolumeShaderMip.NUM_BLOCK_SCALES - 2 );
 		final int lowestProbeLevel = Math.max( 0, viewBaseLevel - Math.min( MAX_FINER_LEVELS, viewBaseLevel ) );
 		final int[] r = multiResolutionStack.resolutions().get( baseLevel ).getR();
-		// key -> whether it is available (a task was made for it)
-		final HashMap< ImageBlockKey< ? >, Boolean > seen = new HashMap<>();
+		// key -> whether complete / partially available; each key is checked once per frame
+		final HashMap< ImageBlockKey< ? >, Boolean > completeSeen = new HashMap<>();
+		final HashMap< ImageBlockKey< ? >, Boolean > partialSeen = new HashMap<>();
+		final HashSet< ImageBlockKey< ? > > taskKeys = new HashSet<>();
 		final HashSet< ImageBlockKey< ? > > probed = new HashSet<>();
 		final List< FillTask > fillTasks = new ArrayList<>();
 		for ( RequiredBlock block : requiredBlocks.getBlocks() )
 		{
 			final int[] g0 = block.getGridPos();
 			final int best = block.getBestLevel();
-			boolean found = false;
+			final int[] order = levelOrder[ best ];
 			boolean listsLevelsBelowBase = false;
-			for ( final int level : levelOrder[ best ] )
+
+			// 1) the first level in the list that is complete (in the texture cache, or all cells loaded).
+			//    Requests the cells of every level it passes, the best level first.
+			boolean foundComplete = false;
+			for ( final int level : order )
 			{
 				if ( level < baseLevel )
 					listsLevelsBelowBase = true;
-				else if ( level <= maxLevel && tryLevel( keyAt( level, g0, r ), level, seen, fillTasks ) )
+				else if ( level <= maxLevel && tryComplete( keyAt( level, g0, r ), level, completeSeen, taskKeys, fillTasks ) )
 				{
-					found = true;
+					foundComplete = true;
 					break;
 				}
 			}
-			if ( !found && listsLevelsBelowBase && baseLevel > lowestProbeLevel && probed.add( keyAt( best, g0, r ) ) )
-			{
-				// is there data at a listed level finer than the base level? then lower the base next frame
-				for ( final int level : levelOrder[ best ] )
-				{
-					if ( level < baseLevel && level >= lowestProbeLevel && hasDataUnder( level, g0, r ) )
+
+			// 2) nothing complete: the first level that is partially there (data still arriving)
+			boolean found = foundComplete;
+			if ( !found )
+				for ( final int level : order )
+					if ( level >= baseLevel && level <= maxLevel && tryPartial( keyAt( level, g0, r ), level, partialSeen, taskKeys, fillTasks ) )
 					{
-						wantedBaseLevel = Math.min( wantedBaseLevel, level );
+						found = true;
 						break;
 					}
-				}
+
+			// 3) nothing complete at the levels the LUT can address: is there something at listed levels finer
+			//    than the base level? then lower the base next frame. Complete tiles already on the GPU first
+			//    (e.g. after zooming out: keep them until the coarser tile is complete; requests nothing),
+			//    then, if nothing at all was found, data that is partially there (live data).
+			if ( !foundComplete && listsLevelsBelowBase && baseLevel > lowestProbeLevel && probed.add( keyAt( best, g0, r ) ) )
+			{
+				int wanted = Integer.MAX_VALUE;
+				for ( final int level : order )
+					if ( level < baseLevel && level >= lowestProbeLevel && hasCompleteTilesUnder( level, g0, r ) )
+					{
+						wanted = level;
+						break;
+					}
+				if ( wanted == Integer.MAX_VALUE && !found )
+					for ( final int level : order )
+						if ( level < baseLevel && level >= lowestProbeLevel && hasDataUnder( level, g0, r ) )
+						{
+							wanted = level;
+							break;
+						}
+				if ( wanted != Integer.MAX_VALUE )
+					wantedBaseLevel = Math.min( wantedBaseLevel, wanted );
 			}
 		}
 		return fillTasks;
 	}
 
 	/**
-	 * Make a fill task for {@code key} if its tile is present or (partially) loadable.
-	 * Each key is checked once per frame.
+	 * Make a fill task for {@code key} if its tile is in the texture cache and COMPLETE, or all its
+	 * cells are loaded (then it will be uploaded completely). Always calls {@code canLoadCompletely},
+	 * which requests (queues) the cells of the block.
 	 *
-	 * @return whether the block is available at this level
+	 * @return whether the block is complete at this level
 	 */
-	private boolean tryLevel( final ImageBlockKey< ResolutionLevel3D< ? > > key, final int level,
-			final HashMap< ImageBlockKey< ? >, Boolean > seen, final List< FillTask > fillTasks )
+	private boolean tryComplete( final ImageBlockKey< ResolutionLevel3D< ? > > key, final int level,
+			final HashMap< ImageBlockKey< ? >, Boolean > seen, final HashSet< ImageBlockKey< ? > > taskKeys, final List< FillTask > fillTasks )
 	{
 		final Boolean known = seen.get( key );
 		if ( known != null )
 			return known;
-		// canLoadCompletely( key ) first: it also requests (queues) all cells of the block
-		final boolean available = textureCache.get( key ) != null | canLoadCompletely( key ) || canLoadPartially( key );
+		final TextureCache.Tile tile = textureCache.get( key );
+		final boolean loadable = canLoadCompletely( key );
+		final boolean complete = loadable || ( tile != null && tile.state() == TextureCache.ContentState.COMPLETE );
+		seen.put( key, complete );
+		if ( complete )
+			addTask( key, level, taskKeys, fillTasks );
+		return complete;
+	}
+
+	/**
+	 * Make a fill task for {@code key} if its tile is in the texture cache (in any state) or
+	 * some cell under its core is loaded: a partial tile, uploaded with zeros for missing cells.
+	 *
+	 * @return whether the block is partially available at this level
+	 */
+	private boolean tryPartial( final ImageBlockKey< ResolutionLevel3D< ? > > key, final int level,
+			final HashMap< ImageBlockKey< ? >, Boolean > seen, final HashSet< ImageBlockKey< ? > > taskKeys, final List< FillTask > fillTasks )
+	{
+		final Boolean known = seen.get( key );
+		if ( known != null )
+			return known;
+		final boolean available = textureCache.get( key ) != null || canLoadPartially( key );
 		seen.put( key, available );
 		if ( available )
-		{
-			fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ), () -> countLoadedCells( key ) ) );
-			finestUsedLevel = Math.min( finestUsedLevel, level );
-		}
+			addTask( key, level, taskKeys, fillTasks );
 		return available;
+	}
+
+	private void addTask( final ImageBlockKey< ResolutionLevel3D< ? > > key, final int level, final HashSet< ImageBlockKey< ? > > taskKeys, final List< FillTask > fillTasks )
+	{
+		if ( taskKeys.add( key ) )
+			fillTasks.add( new DefaultFillTask( key, buf -> loadTile( key, buf ), () -> containsData( key ), () -> countLoadedCells( key ) ) );
+		finestUsedLevel = Math.min( finestUsedLevel, level );
+	}
+
+	/**
+	 * Whether any block at the finer {@code level} inside base-level block {@code g0} is in the
+	 * texture cache and COMPLETE. Looks only at the GPU cache: requests nothing.
+	 */
+	private boolean hasCompleteTilesUnder( final int level, final int[] g0, final int[] baseR )
+	{
+		final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+		final int[] rl = resolution.getR();
+		final int[] blockSize = cacheSpec.blockSize();
+		final int[] start = new int[ 3 ];
+		final int[] end = new int[ 3 ];
+		for ( int d = 0; d < 3; ++d )
+		{
+			final int n = Math.max( 1, baseR[ d ] / rl[ d ] );
+			final int numBlocks = ( int ) ( ( resolution.getImage().dimension( d ) + blockSize[ d ] - 1 ) / blockSize[ d ] );
+			start[ d ] = g0[ d ] * n;
+			end[ d ] = Math.min( start[ d ] + n, numBlocks );
+		}
+		for ( int z = start[ 2 ]; z < end[ 2 ]; ++z )
+			for ( int y = start[ 1 ]; y < end[ 1 ]; ++y )
+				for ( int x = start[ 0 ]; x < end[ 0 ]; ++x )
+				{
+					final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, new int[] { x, y, z } ) );
+					if ( tile != null && tile.state() == TextureCache.ContentState.COMPLETE )
+						return true;
+				}
+		return false;
 	}
 
 	/**
@@ -624,6 +724,34 @@ public class VolumeBlocks
 			finerBaseOffset = Math.min( finerBaseOffset, viewBaseLevel - baseLevel - 1 );
 	}
 
+	/** whether the level list for {@code bestLevel} contains levels finer than it */
+	private boolean listsFinerLevels( final int bestLevel )
+	{
+		for ( final int level : levelOrder[ bestLevel ] )
+			if ( level < bestLevel )
+				return true;
+		return false;
+	}
+
+	/**
+	 * Whether a LUT covering the whole volume at {@code level} would stay within the LUT limits
+	 * (an upper bound for any view, so it can be checked before the visible blocks are known).
+	 */
+	private boolean wholeVolumeLutFits( final int level )
+	{
+		final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+		final int[] blockSize = cacheSpec.blockSize();
+		long texels = 1;
+		for ( int d = 0; d < 3; ++d )
+		{
+			final long n = ( resolution.getImage().dimension( d ) + blockSize[ d ] - 1 ) / blockSize[ d ] + 2;
+			if ( n > ( d == 2 ? lutMaxDepth : lutMaxDimension ) )
+				return false;
+			texels *= n;
+		}
+		return texels <= MAX_FALLBACK_LUT_TEXELS;
+	}
+
 	/**
 	 * Estimate whether the LUT for the visible region would stay within its limits at
 	 * {@code candidateBase}, from the block range required at the current base level.
@@ -655,28 +783,33 @@ public class VolumeBlocks
 	}
 
 	/**
-	 * For stacks with a {@link LevelFallbackOrder}: put the first level of the block's list that is
-	 * present in the texture cache (and addressable by the LUT) into the LUT.
+	 * For stacks using the ordered level choice: put the first level of the block's list whose tile is
+	 * in the texture cache and COMPLETE into the LUT, or, if there is none, the first with a partial
+	 * (INCOMPLETE) tile. Only levels the LUT can address are considered.
 	 *
 	 * @return whether the block is complete (its best level, completely loaded)
 	 */
 	private boolean putFirstPresentTile( final RequiredBlock block, final int[] g0, final int[] r, final int[] gj, final int maxLevel, final int timestamp )
 	{
 		final int best = block.getBestLevel();
-		for ( final int level : levelOrder[ best ] )
+		// first pass: COMPLETE tiles only; second pass: also INCOMPLETE (partial) tiles
+		for ( int pass = 0; pass < 2; ++pass )
 		{
-			if ( level < baseLevel || level > maxLevel )
-				continue;
-			final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
-			final double[] sj = resolution.getS();
-			for ( int d = 0; d < 3; ++d )
-				gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * r[ d ] );
-			final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, gj ) );
-			if ( tile != null )
+			for ( final int level : levelOrder[ best ] )
 			{
-				tile.useAtTimestamp( timestamp );
-				lut.putTile( g0, tile, level );
-				return level == best && tile.state() != TextureCache.ContentState.INCOMPLETE;
+				if ( level < baseLevel || level > maxLevel )
+					continue;
+				final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+				final double[] sj = resolution.getS();
+				for ( int d = 0; d < 3; ++d )
+					gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * r[ d ] );
+				final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, gj ) );
+				if ( tile != null && ( pass == 1 || tile.state() == TextureCache.ContentState.COMPLETE ) )
+				{
+					tile.useAtTimestamp( timestamp );
+					lut.putTile( g0, tile, level );
+					return level == best && tile.state() == TextureCache.ContentState.COMPLETE;
+				}
 			}
 		}
 		return false;
