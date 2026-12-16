@@ -1,5 +1,15 @@
 # Updates history
 
+## 0.6.5
+
+- added "live mode", that shows partially uploaded tiles;
+- added `LiveFallBackOrder` class that allows to show finer resolution tiles, if loaded;
+- added checks on global lut table, if it is too big to fit the texture.
+
+## 0.6.4
+
+- fixes GPU memory allocation for data type.
+
 ## 0.6.3
 
 - fixed out-of-bounds sampling for multi-resolution volumes.

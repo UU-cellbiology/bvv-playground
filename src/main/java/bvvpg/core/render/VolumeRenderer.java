@@ -157,6 +157,12 @@ public class VolumeRenderer
 	 * level luts per volume (LookupTextureARGB),
 	 * each has an offset along z-axis. **/
 	private final GlobalCacheLutTexture globalCacheLutTexture;
+
+	/** GL_MAX_3D_TEXTURE_SIZE of the current context, queried on the first render (0 = not yet) */
+	private int max3DTextureSize = 0;
+
+	/** whether the combined LUT texture exceeded GL_MAX_3D_TEXTURE_SIZE in the previous frame (to warn once) */
+	private boolean globalLutTooLarge = false;
 	
 	/** sampler2DArray wrapper that handles color LUTs 
 	 * (GPU upload and check if they are expired) for ConverterSetups. 
@@ -298,6 +304,12 @@ public class VolumeRenderer
 	{
 		final long maxRenderNanoTime = System.nanoTime() + 1_000_000L * maxRenderMillis;
 		final JoglGpuContext context = JoglGpuContext.get( gl );
+		if ( max3DTextureSize == 0 )
+		{
+			final int[] val = new int[ 1 ];
+			gl.glGetIntegerv( 0x8073 /* GL_MAX_3D_TEXTURE_SIZE */, val, 0 );
+			max3DTextureSize = val[ 0 ] > 0 ? val[ 0 ] : 2048;
+		}
 		nextRequestedRepaint.type = NONE;
 		if ( renderStacks.isEmpty() )
 			return nextRequestedRepaint.type;
@@ -583,10 +595,13 @@ public class VolumeRenderer
 		final List< VolumeBlocks > volumesR32 = new ArrayList<>();
 		final boolean [] updatePixelType = new boolean[3];
 		
+		// LUT limits: the LUTs of all volumes are stacked along z in globalCacheLutTexture
+		final int lutMaxDepth = Math.max( 1, max3DTextureSize / Math.max( 1, multiResStacks.size() ) );
 		for ( int i = 0; i < multiResStacks.size(); i++ )
 		{
 			final MultiResolutionStack3D< ? > stack = multiResStacks.get( i );
 			final VolumeBlocks volume = volumes.get( i );
+			volume.setLutLimits( max3DTextureSize, lutMaxDepth );
 			final PrimitiveType primitiveType = getPrimitiveType( stack.getType() );
 			if ( primitiveType == BYTE )
 			{
@@ -627,6 +642,15 @@ public class VolumeRenderer
 		{
 			 volumes.get( i ).getLookupTexture().addToGlobalLut( globalCacheLutTexture );
 		}
+		final boolean tooLarge = globalCacheLutTexture.texWidth() > max3DTextureSize
+				|| globalCacheLutTexture.texHeight() > max3DTextureSize
+				|| globalCacheLutTexture.texDepth() > max3DTextureSize;
+		if ( tooLarge && !globalLutTooLarge )
+			System.err.println( "BigVolumeViewer: combined block lookup texture "
+					+ globalCacheLutTexture.texWidth() + "x" + globalCacheLutTexture.texHeight() + "x" + globalCacheLutTexture.texDepth()
+					+ " exceeds GL_MAX_3D_TEXTURE_SIZE (" + max3DTextureSize + ") for " + multiResStacks.size()
+					+ " multi-resolution sources; rendering may be wrong. Zoom in or show fewer sources." );
+		globalLutTooLarge = tooLarge;
 		globalCacheLutTexture.upload( context );
 		
 		if ( !complete )

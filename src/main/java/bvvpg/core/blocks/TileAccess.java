@@ -87,6 +87,25 @@ public class TileAccess< S >
 		return gcopy.canLoadCompletely( min, cacheSpec.paddedBlockSize(), dataAccess, failfast );
 	}
 
+	/**
+	 * Whether any source cell under the core (without padding) of the block at gridPos is loaded.
+	 * Unlike {@link #canLoadPartially}, a neighbour's cell that only reaches into the padding does not count.
+	 */
+	public boolean canLoadPartiallyCore( final int[] gridPos )
+	{
+		for ( int d = 0; d < 3; ++d )
+			min[ d ] = gridPos[ d ] * cacheSpec.blockSize()[ d ];
+		return gcopy.canLoadPartially( min, cacheSpec.blockSize(), dataAccess );
+	}
+
+	/** number of source cells under the block at gridPos that are loaded right now */
+	public int countLoadedCells( final int[] gridPos )
+	{
+		for ( int d = 0; d < 3; ++d )
+			min[ d ] = gridPos[ d ] * cacheSpec.blockSize()[ d ] - cacheSpec.padOffset()[ d ];
+		return gcopy.countLoaded( min, cacheSpec.paddedBlockSize(), dataAccess );
+	}
+
 	public boolean canLoadPartially( final int[] gridPos )
 	{
 		for ( int d = 0; d < 3; ++d )

@@ -69,6 +69,9 @@ public class TextureCache implements Texture3D
 
 		ContentState state;
 
+		/** loaded source cells in the uploaded data, -1 if unknown */
+		int loadedCells = -1;
+
 		int lru;
 
 		Tile( final int x, final int y, final int z )
@@ -141,6 +144,12 @@ public class TextureCache implements Texture3D
 		public void fill( final UploadBuffer buffer )
 		{
 			task.fill( buffer );
+		}
+
+		@Override
+		public int numLoadedCells()
+		{
+			return task.numLoadedCells();
 		}
 
 		Tile getTile()
@@ -265,7 +274,7 @@ public class TextureCache implements Texture3D
 			}
 			else
 			{
-				if ( tile.state == INCOMPLETE )
+				if ( tile.state == INCOMPLETE && hasNewData( task, tile ) )
 				{
 					update.add( new TileFillTask( task, tile ) );
 					/*
@@ -285,6 +294,19 @@ public class TextureCache implements Texture3D
 
 		final List< Tile > fillTiles = assignFillTiles( newsize, mark );
 		return new StagedTasks( tileFillTasks, fillTiles );
+	}
+
+	/**
+	 * Whether an INCOMPLETE tile should be uploaded again: only if more source cells
+	 * are loaded now than when it was last uploaded (or if either count is unknown).
+	 * Without this check, every INCOMPLETE tile is copied and uploaded on every frame.
+	 */
+	private static boolean hasNewData( final FillTask task, final Tile tile )
+	{
+		if ( tile.loadedCells < 0 )
+			return true;
+		final int n = task.numLoadedCells();
+		return n < 0 || n > tile.loadedCells;
 	}
 
 	private boolean blockedTileInitialized = false;
@@ -346,6 +368,17 @@ public class TextureCache implements Texture3D
 	 */
 	void assign( final Tile tile, final ImageBlockKey< ? > key, final ContentState state )
 	{
+		assign( tile, key, state, -1 );
+	}
+
+	/**
+	 * Called for each tile when its content is updated.
+	 *
+	 * @param loadedCells
+	 *            loaded source cells in the uploaded data, -1 if unknown
+	 */
+	void assign( final Tile tile, final ImageBlockKey< ? > key, final ContentState state, final int loadedCells )
+	{
 		if ( ! key.equals( tile.content ) )
 		{
 			if ( tile.content != null )
@@ -354,6 +387,7 @@ public class TextureCache implements Texture3D
 		}
 		tile.content = key;
 		tile.state = state;
+		tile.loadedCells = loadedCells;
 	}
 
 	private static final Comparator< Tile > lruComparator = new Comparator< Tile >()
