@@ -29,6 +29,7 @@
 package bvvpg.core.render;
 
 import bdv.util.volatiles.VolatileView;
+import bvvpg.core.blocks.LevelFallbackOrder;
 import bvvpg.core.blocks.PartialTileUpload;
 
 import bvvpg.core.blockmath.FindRequiredBlocks;
@@ -99,14 +100,17 @@ public class VolumeBlocks
 	private RequiredBlocks requiredBlocks;
 
 	/**
-	 * For stacks marked {@link PartialTileUpload} (data still being written): how many levels
+	 * For stacks with a {@link LevelFallbackOrder} that lists finer levels: how many levels
 	 * the LUT base level may be lowered below what the view needs, so that finer levels can
 	 * stand in for coarser ones that are not written yet (e.g. a pyramid built after acquisition).
 	 */
 	public static int MAX_FINER_LEVELS = 3;
 
-	/** whether the current stack may use finer levels as fallback (marked {@link PartialTileUpload}) */
+	/** whether the current stack has its own {@link LevelFallbackOrder} (which may include finer levels) */
 	private boolean finerFallback;
+
+	/** per best level: the levels to try, from the stack's {@link LevelFallbackOrder}; computed in init */
+	private int[][] levelOrder;
 
 	/** base level the view needs, before lowering it for finer fallback */
 	private int viewBaseLevel;
@@ -176,7 +180,16 @@ public class VolumeBlocks
 		if ( overflowLimitFrames > 0 && --overflowLimitFrames == 0 )
 			overflowOffsetLimit = Integer.MAX_VALUE;
 		previousStack = multiResolutionStack;
-		finerFallback = allowsPartialUpload( multiResolutionStack.resolutions().get( 0 ) );
+		final LevelFallbackOrder order = levelFallbackOrder( multiResolutionStack.resolutions().get( 0 ) );
+		finerFallback = order != null;
+		if ( finerFallback )
+		{
+			final int numLevels = multiResolutionStack.resolutions().size();
+			if ( levelOrder == null || levelOrder.length != numLevels )
+				levelOrder = new int[ numLevels ][];
+			for ( int best = 0; best < numLevels; ++best )
+				levelOrder[ best ] = order.levelsToTry( best, numLevels );
+		}
 		baseLevel = finerFallback ? Math.max( 0, viewBaseLevel - finerBaseOffset ) : viewBaseLevel;
 	}
 
@@ -289,6 +302,11 @@ public class VolumeBlocks
 		for ( RequiredBlock block : requiredBlocks.getBlocks() )
 		{
 			final int[] g0 = block.getGridPos();
+			if ( finerFallback )
+			{
+				complete &= putFirstPresentTile( block, g0, r, gj, maxLevel, timestamp );
+				continue;
+			}
 			boolean placed = false;
 			for ( int level = block.getBestLevel(); level <= maxLevel; ++level )
 			{
@@ -308,25 +326,6 @@ public class VolumeBlocks
 				}
 				else if ( level == maxLevel )
 					complete = false;
-			}
-			if ( !placed && finerFallback )
-			{
-				// nothing at the best level or coarser: use the closest finer level that is present
-				for ( int level = Math.min( block.getBestLevel(), maxLevel + 1 ) - 1; level >= baseLevel; --level )
-				{
-					final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
-					final double[] sj = resolution.getS();
-					for ( int d = 0; d < 3; ++d )
-						gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * r[ d ] );
-					final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, gj ) );
-					if ( tile != null )
-					{
-						tile.useAtTimestamp( timestamp );
-						lut.putTile( g0, tile, level );
-						complete = false;
-						break;
-					}
-				}
 			}
 		}
 		return complete;
@@ -484,9 +483,8 @@ public class VolumeBlocks
 	}
 
 	/**
-	 * Fill tasks for stacks marked {@link PartialTileUpload}. Like the normal version
-	 * (best level first, then coarser), but if no level from the best one up is available,
-	 * the closest finer level down to {@link #baseLevel} is used. For blocks that have
+	 * Fill tasks for stacks with a {@link LevelFallbackOrder}: the levels of the block's list are
+	 * tried in order (those the LUT can address, from {@link #baseLevel} up). For blocks that have
 	 * nothing at or above the base level, finer levels below it are probed (once per
 	 * best-level tile), and {@link #wantedBaseLevel} records the finest level with data,
 	 * so that the base level can be lowered for the next frame.
@@ -505,16 +503,23 @@ public class VolumeBlocks
 			final int[] g0 = block.getGridPos();
 			final int best = block.getBestLevel();
 			boolean found = false;
-			for ( int level = best; level <= maxLevel && !found; ++level )
-				found = tryLevel( keyAt( level, g0, r ), level, seen, fillTasks );
-			for ( int level = best - 1; level >= baseLevel && !found; --level )
-				found = tryLevel( keyAt( level, g0, r ), level, seen, fillTasks );
-			if ( !found && baseLevel > lowestProbeLevel && probed.add( keyAt( best, g0, r ) ) )
+			boolean listsLevelsBelowBase = false;
+			for ( final int level : levelOrder[ best ] )
 			{
-				// is there data finer than the base level? then lower the base next frame
-				for ( int level = baseLevel - 1; level >= lowestProbeLevel; --level )
+				if ( level < baseLevel )
+					listsLevelsBelowBase = true;
+				else if ( level <= maxLevel && tryLevel( keyAt( level, g0, r ), level, seen, fillTasks ) )
 				{
-					if ( hasDataUnder( level, g0, r ) )
+					found = true;
+					break;
+				}
+			}
+			if ( !found && listsLevelsBelowBase && baseLevel > lowestProbeLevel && probed.add( keyAt( best, g0, r ) ) )
+			{
+				// is there data at a listed level finer than the base level? then lower the base next frame
+				for ( final int level : levelOrder[ best ] )
+				{
+					if ( level < baseLevel && level >= lowestProbeLevel && hasDataUnder( level, g0, r ) )
 					{
 						wantedBaseLevel = Math.min( wantedBaseLevel, level );
 						break;
@@ -647,6 +652,43 @@ public class VolumeBlocks
 	private boolean canLoadCompletely( final ImageBlockKey< ResolutionLevel3D< ? > > key )
 	{
 		return tileAccess.get( key.image(), cacheSpec ).canLoadCompletely( key.pos(), false );
+	}
+
+	/**
+	 * For stacks with a {@link LevelFallbackOrder}: put the first level of the block's list that is
+	 * present in the texture cache (and addressable by the LUT) into the LUT.
+	 *
+	 * @return whether the block is complete (its best level, completely loaded)
+	 */
+	private boolean putFirstPresentTile( final RequiredBlock block, final int[] g0, final int[] r, final int[] gj, final int maxLevel, final int timestamp )
+	{
+		final int best = block.getBestLevel();
+		for ( final int level : levelOrder[ best ] )
+		{
+			if ( level < baseLevel || level > maxLevel )
+				continue;
+			final ResolutionLevel3D< ? > resolution = multiResolutionStack.resolutions().get( level );
+			final double[] sj = resolution.getS();
+			for ( int d = 0; d < 3; ++d )
+				gj[ d ] = ( int ) ( g0[ d ] * sj[ d ] * r[ d ] );
+			final TextureCache.Tile tile = textureCache.get( new ImageBlockKey<>( resolution, gj ) );
+			if ( tile != null )
+			{
+				tile.useAtTimestamp( timestamp );
+				lut.putTile( g0, tile, level );
+				return level == best && tile.state() != TextureCache.ContentState.INCOMPLETE;
+			}
+		}
+		return false;
+	}
+
+	/** the {@link LevelFallbackOrder} of a resolution level's image (unwrapping a VolatileView), or null */
+	private static LevelFallbackOrder levelFallbackOrder( final ResolutionLevel3D< ? > resolution )
+	{
+		Object img = resolution.getImage();
+		if ( img instanceof VolatileView )
+			img = ( ( VolatileView< ?, ? > ) img ).getVolatileViewData().getImg();
+		return img instanceof LevelFallbackOrder ? ( LevelFallbackOrder ) img : null;
 	}
 
 	/** images marked {@link PartialTileUpload} (e.g. data still being written) get partial tiles uploaded **/
