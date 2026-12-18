@@ -1,5 +1,9 @@
 # Updates history
 
+## 0.6.6
+
+- fix slider thumbs for newer FlatLaf;
+
 ## 0.6.5
 
 - added "live mode", that shows partially uploaded tiles;
