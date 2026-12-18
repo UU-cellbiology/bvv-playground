@@ -33,7 +33,6 @@ import com.formdev.flatlaf.ui.FlatSliderUI;
 import com.formdev.flatlaf.ui.FlatUIUtils;
 import com.formdev.flatlaf.util.UIScale;
 
-import java.awt.Color;
 import java.awt.Cursor;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
@@ -45,7 +44,6 @@ import javax.swing.JComponent;
 import javax.swing.JSlider;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
-import javax.swing.UIManager;
 import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 
@@ -298,46 +296,41 @@ class RangeSliderUIFL extends FlatSliderUI
 		// Do nothing.
 	}
 
+	/**
+	 * Paints one thumb with FlatLaf's own {@link FlatSliderUI#paintThumb(Graphics)},
+	 * which paints {@code thumbRect} in the {@code thumbHover}/{@code thumbPressed}
+	 * state: they are set to this thumb's for the call and restored after.
+	 * The static {@code FlatSliderUI.paintThumb(...)} is not called directly,
+	 * because its signature changed in FlatLaf 3.8 (an extra thumbArc argument).
+	 */
 	private void paintThumbLU(final Graphics g, int nThumb)
 	{
-		final Rectangle rec;
-		boolean thumbHover_ = thumbHover;
-		boolean thumbPressed_ = thumbPressed;
+		final Rectangle oldThumbRect = thumbRect;
+		final boolean oldHover = thumbHover;
+		final boolean oldPressed = thumbPressed;
 		if(nThumb == 0)
 		{
-			rec = thumbRect;
-			thumbHover_ = bLowerHover;
-			thumbPressed_ = lowerDragging;
+			thumbHover = bLowerHover;
+			thumbPressed = lowerDragging;
 		}
 		else
 		{
-			rec = upperThumbRect;
-			thumbHover_ = bUpperHover;
-			thumbPressed_ = upperDragging;
+			thumbRect = upperThumbRect;
+			thumbHover = bUpperHover;
+			thumbPressed = upperDragging;
 		}
-		
-		
-		Object[] oldRenderingHints = FlatUIUtils.setRenderingHints( g );
-		//thumbHover = false;
-		//thumbPressed = false;
-		
-		Color thumbColor_ = getThumbColor();
-		Color defaultForeground = UIManager.getColor( "Slider.foreground" );
-		Color color = FlatSliderUI.stateColor( slider, thumbHover_, thumbPressed_,
-			thumbColor_, disabledThumbColor, null, hoverThumbColor, pressedThumbColor );
-		color = FlatUIUtils.deriveColor( color, thumbColor_ );
-
-		Color foreground = slider.getForeground();
-		Color borderColor = (thumbBorderColor != null && foreground == defaultForeground)
-			? FlatSliderUI.stateColor( slider, false, false, thumbBorderColor, disabledThumbBorderColor, focusedThumbBorderColor, null, null )
-			: null;
-
-		Color focusedColor_ = FlatUIUtils.deriveColor( this.focusedColor,
-			(foreground != defaultForeground) ? foreground : focusBaseColor );
-
-		FlatSliderUI.paintThumb( g, slider, rec, isRoundThumb(), color, borderColor, focusedColor_, thumbBorderWidth, focusWidth );
-		FlatUIUtils.resetRenderingHints( g, oldRenderingHints );
-		oldRenderingHints = null;
+		final Object[] oldRenderingHints = FlatUIUtils.setRenderingHints( g );
+		try
+		{
+			super.paintThumb( g );
+		}
+		finally
+		{
+			FlatUIUtils.resetRenderingHints( g, oldRenderingHints );
+			thumbRect = oldThumbRect;
+			thumbHover = oldHover;
+			thumbPressed = oldPressed;
+		}
 	}
 	/**
 	 * Paints the thumb for the lower value using the specified graphics object.
